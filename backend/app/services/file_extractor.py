@@ -321,13 +321,25 @@ class FileExtractionService:
         )
 
         # Stage 3: Document classification (explicit caller overrides win when provided).
-        results: list[ExtractedDocument] = []
+        # Pass 1: reserve explicit IDs from the source document first so an unlabeled
+        # preamble segment can never steal an explicit ID (e.g., turning real D1 into D2).
         apply_single_override = len(segments) == 1
-        for seg in segments:
+        assigned_ids: list[Optional[str]] = [None] * len(segments)
+        for idx, seg in enumerate(segments):
             preferred_id = (
                 doc_id if (apply_single_override and doc_id) else seg.explicit_id
             )
-            assigned_id = _allocate_document_id(id_pool, preferred_id=preferred_id)
+            if preferred_id:
+                assigned_ids[idx] = _allocate_document_id(id_pool, preferred_id=preferred_id)
+
+        # Pass 2: assign auto-generated IDs only to segments that lacked an explicit ID.
+        for idx in range(len(segments)):
+            if assigned_ids[idx] is None:
+                assigned_ids[idx] = _allocate_document_id(id_pool, preferred_id=None)
+
+        results: list[ExtractedDocument] = []
+        for idx, seg in enumerate(segments):
+            assigned_id = assigned_ids[idx] or _allocate_document_id(id_pool, preferred_id=None)
 
             classified = self.classifier.classify(
                 seg.content,

@@ -14,13 +14,24 @@ from typing import Optional
 # by a bullet or "Document"/"Doc"/"Record"/"Section"/"Exhibit" keyword).
 # Requires a clear header delimiter so inline prose references like "see D3" or
 # "supersedes D1" are never mistaken for a new document boundary.
+_HEADER_START_KEYWORDS = (
+    r"final|draft|official|unofficial|student|candidate|applicant|earlier|later|"
+    r"previous|updated|revised|policy|record|correction|backlog|transcript|"
+    r"message|certificate|academic|placement|company|type|status|authority|zero"
+)
+
 _LINE_START_ID_RE = re.compile(
     r"^\s*(?:[-*•>]\s+)?"
     r"(?:(?:document|doc|record|entry|section|exhibit)\s+)?"
     r"(?:"
     r"\[(?P<bracket_id>D\d{1,3})\]\s*(?:[:\-–—\.|]\s*)?"
     r"|\((?P<paren_id>D\d{1,3})\)\s*(?:[:\-–—\.|]\s*)?"
-    r"|(?P<plain_id>D\d{1,3})\s*(?:\([^\)]{1,60}\)\s*[:\-–—|]\s*|\[[^\]]{1,60}\]\s*[:\-–—|]?\s*|[:\-–—|]\s*|\.(?:\s+|$)|\s*$)"
+    r"|(?P<plain_id>D\d{1,3})\s*(?:"
+    r"(?P<header_meta>\([^\)]{1,60}\)|\[[^\]]{1,60}\])\s*[:\-–—|]?\s*"
+    r"|[:\-–—|]\s*"
+    r"|\.(?:\s+|$)"
+    rf"|(?=\s+(?:{_HEADER_START_KEYWORDS})\b)\s+"
+    r"|\s*$)"
     r")",
     re.IGNORECASE,
 )
@@ -66,22 +77,19 @@ def _expand_inline_boundaries(text: str) -> list[str]:
 
 
 def _looks_like_substantive_preamble(text: str) -> bool:
-    """Return True if leading text before the first explicit ID holds factual content."""
+    """Return True only if leading text before the first explicit ID contains actual claims.
+
+    Prevents PDF title banners (e.g., 'Campus Placement Eligibility Policy Packet')
+    from being treated as a separate document and displacing explicit IDs like D1.
+    """
     lower = text.lower()
-    factual_markers = (
-        "cgpa",
-        "backlog",
-        "policy",
-        "minimum",
-        "maximum",
-        "requires",
-        "eligibility",
-        "transcript",
-        "correction",
-        "supersedes",
-        "active",
+    has_numeric_claim = bool(
+        re.search(r"\bcgpa\s*(?:is|of|=|:|>=|>|at\s+least|[-–—])?\s*\d+(?:\.\d+)?\b", lower)
+        or re.search(r"\b(?:minimum|maximum|requires|at\s+least|cutoff|cut-off)\b.{0,24}\d", lower)
+        or re.search(r"\b(?:no|none|zero|\d+)\s+(?:active\s+)?backlogs?\b", lower)
+        or re.search(r"\bbacklogs?\s*(?:is|are|=|:|<=|[-–—])?\s*(?:no|none|zero|\d+)\b", lower)
     )
-    return any(marker in lower for marker in factual_markers)
+    return has_numeric_claim
 
 
 def _strip_leading_separator(text: str) -> str:
@@ -125,9 +133,12 @@ class DocumentSegmenter:
             if not match:
                 continue
             explicit_id = _normalize_explicit_id(match)
+            header_meta = (match.groupdict().get("header_meta") or "").strip()
             remainder = _strip_leading_separator(line[match.end():])
-            # Guard against false positives like "D1 is outdated" or plain "D1 2026"
-            # (already filtered by delimiter requirement, extra safety for trailing dot in prose).
+            # Preserve parenthesized/bracketed header tags (e.g. "(Draft Policy)" or "[Final]")
+            # so downstream classification never loses status, authority, or document type cues.
+            if header_meta:
+                remainder = f"{header_meta}: {remainder}" if remainder else header_meta
             if explicit_id:
                 markers.append((idx, explicit_id, remainder))
 

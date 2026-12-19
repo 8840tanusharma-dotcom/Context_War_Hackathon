@@ -151,7 +151,7 @@ def extract_question_target(question: str) -> Optional[str]:
 def _extract_document_company(content: str) -> Optional[str]:
     """Extract a named company from a policy statement when explicitly specified."""
     patterns = (
-        r"^(?:for\s+)?([A-Z][A-Za-z0-9_-]{1,})\s+(?:requires|policy|criteria|eligibility|cutoff|must|needs)\b",
+        r"(?:^|:\s+)(?:for\s+)?([A-Z][A-Za-z0-9_-]{1,})\s+(?:requires|policy|criteria|eligibility|cutoff|must|needs)\b",
         r"\b(?:final|draft|official|revised|updated|approved|placement|campus)\s+([A-Z][A-Za-z0-9_-]{1,})\s+(?:placement\s+)?(?:policy|criteria|eligibility|cutoff)\b",
         r"\bpolicy\s+for\s+([A-Za-z][A-Za-z0-9_-]*)\b",
         r"\bcompany\s*[:\-–—]\s*([A-Za-z][A-Za-z0-9_-]*)\b",

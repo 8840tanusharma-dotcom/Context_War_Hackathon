@@ -310,3 +310,239 @@ def test_scanned_pdf_preserves_authority_recency_and_ignores_draft_and_student_m
         "decision": "eligible",
         "evidence": ["D1", "D4", "D5"],
     }
+
+
+def test_scanned_pdf_with_title_banner_preserves_d1_over_draft_d2(client: TestClient) -> None:
+    """Title banner mentioning 'policy'/'eligibility' must never steal ID D1 and turn real D1 into D2."""
+    status = get_ocr_status()
+    if not status["available"]:
+        pytest.skip(f"Tesseract OCR unavailable: {status['missing']}")
+
+    scanned_pdf = _build_same_page_scanned_pdf([
+        "ProofIQ Eligible Scanned Test - Placement Policy Packet",
+        "",
+        "D1: Final official Nexa policy - minimum CGPA 7.0",
+        "and zero active backlogs.",
+        "D2: Draft policy - Nexa requires minimum CGPA 7.5.",
+        "D3: Official student record - Student CGPA is 7.2.",
+        "D5: Official backlog record - zero active backlogs.",
+    ])
+
+    extract_resp = client.post(
+        "/api/documents/extract",
+        files=[("files", ("ProofIQ_Eligible_Scanned_Test.pdf", scanned_pdf, "application/pdf"))],
+    )
+    assert extract_resp.status_code == 200, extract_resp.text
+    docs = extract_resp.json()["documents"]
+    assert [d["id"] for d in docs] == ["D1", "D2", "D3", "D5"]
+    assert docs[0]["status"] == "final"
+    assert docs[1]["status"] == "draft"
+
+    upload_resp = client.post(
+        "/api/context-war/upload",
+        data={"case_id": "CASE-001", "question": "Is the student eligible for Nexa?"},
+        files=[("files", ("ProofIQ_Eligible_Scanned_Test.pdf", scanned_pdf, "application/pdf"))],
+    )
+    assert upload_resp.status_code == 200, upload_resp.text
+    assert upload_resp.json() == {
+        "case_id": "CASE-001",
+        "decision": "eligible",
+        "evidence": ["D1", "D3", "D5"],
+    }
+
+
+def test_parenthesized_header_tags_preserve_draft_vs_final_classification(client: TestClient) -> None:
+    """Header tags like '(Final Policy):' and '(Draft Policy):' are kept so D2 stays draft."""
+    packet_txt = (
+        "D1 (Final Policy): Nexa requires CGPA >= 7.0 and zero active backlogs.\n"
+        "D2 (Draft Policy): Nexa requires CGPA >= 7.5.\n"
+        "D3 (Student Record): Student CGPA is 7.2.\n"
+        "D5 (Backlog Record): Student has zero active backlogs.\n"
+    ).encode("utf-8")
+
+    extract_resp = client.post(
+        "/api/documents/extract",
+        files=[("files", ("tagged_packet.txt", packet_txt, "text/plain"))],
+    )
+    assert extract_resp.status_code == 200, extract_resp.text
+    docs = extract_resp.json()["documents"]
+    by_id = {d["id"]: d for d in docs}
+    assert by_id["D1"]["status"] == "final"
+    assert by_id["D1"]["document_type"] == "policy"
+    assert by_id["D2"]["status"] == "draft"
+    assert by_id["D2"]["document_type"] == "policy"
+
+    upload_resp = client.post(
+        "/api/context-war/upload",
+        data={"case_id": "CASE-001", "question": "Is the student eligible for Nexa?"},
+        files=[("files", ("tagged_packet.txt", packet_txt, "text/plain"))],
+    )
+    assert upload_resp.status_code == 200, upload_resp.text
+    assert upload_resp.json() == {
+        "case_id": "CASE-001",
+        "decision": "eligible",
+        "evidence": ["D1", "D3", "D5"],
+    }
+
+
+def test_final_policy_referencing_draft_is_not_misclassified_as_draft(client: TestClient) -> None:
+    """A final policy stating it replaces/supersedes an earlier draft must remain status='final'."""
+    packet_txt = (
+        "D1: Final official Nexa policy (replaces earlier draft D2) - minimum CGPA 7.0 and zero active backlogs.\n"
+        "D2: Draft Nexa policy - minimum CGPA 7.5.\n"
+        "D3: Official student record - CGPA 7.2.\n"
+        "D5: Official backlog record - zero active backlogs.\n"
+    ).encode("utf-8")
+
+    extract_resp = client.post(
+        "/api/documents/extract",
+        files=[("files", ("final_replaces_draft.txt", packet_txt, "text/plain"))],
+    )
+    assert extract_resp.status_code == 200, extract_resp.text
+    by_id = {d["id"]: d for d in extract_resp.json()["documents"]}
+    assert by_id["D1"]["status"] == "final"
+    assert by_id["D2"]["status"] == "draft"
+
+    upload_resp = client.post(
+        "/api/context-war/upload",
+        data={"case_id": "CASE-001", "question": "Is the student eligible for Nexa?"},
+        files=[("files", ("final_replaces_draft.txt", packet_txt, "text/plain"))],
+    )
+    assert upload_resp.status_code == 200, upload_resp.text
+    assert upload_resp.json() == {
+        "case_id": "CASE-001",
+        "decision": "eligible",
+        "evidence": ["D1", "D3", "D5"],
+    }
+
+
+def test_explicit_ids_reserved_before_unlabeled_preamble() -> None:
+    """Even a factual unlabeled preamble cannot steal explicit ID 'D1' from a labeled segment."""
+    from app.services.file_extractor import FileExtractionService
+
+    packet = (
+        "Preliminary note: minimum CGPA 6.0\n"
+        "D1: Final official Nexa policy - minimum CGPA 7.0 and zero active backlogs.\n"
+        "D2: Draft policy - Nexa requires CGPA >= 7.5.\n"
+        "D3: Student CGPA is 7.2.\n"
+        "D5: Zero active backlogs.\n"
+    ).encode("utf-8")
+
+    docs = FileExtractionService().extract_documents_from_bytes(
+        data=packet,
+        filename="reserved_ids.txt",
+        mime_type="text/plain",
+    )
+    by_id = {d.id: d for d in docs}
+    assert "D1" in by_id
+    assert "Final official Nexa policy" in by_id["D1"].content
+    assert by_id["D1"].status == "final"
+    assert by_id["D2"].status == "draft"
+    assert "Draft policy" in by_id["D2"].content
+
+
+def test_earlier_draft_policy_stays_draft_and_final_override_references_stay_final(
+    client: TestClient,
+) -> None:
+    """'Earlier Draft Policy' stays draft; final policy mentioning superseded/replaced draft stays final."""
+    packet_1 = (
+        "D1: Final official Nexa policy - supersedes the earlier Nexa draft policy (D2).\n"
+        "Nexa requires CGPA >= 7.0 and zero active backlogs.\n"
+        "D2: Earlier Draft Policy.\n"
+        "Nexa requires CGPA >= 7.5.\n"
+        "D3: Official Transcript.\n"
+        "Student CGPA is 7.2.\n"
+        "D5: Official Backlog Certificate.\n"
+        "Student has zero active backlogs.\n"
+    ).encode("utf-8")
+
+    ext_1 = client.post(
+        "/api/documents/extract",
+        files=[("files", ("earlier_draft_case.txt", packet_1, "text/plain"))],
+    )
+    assert ext_1.status_code == 200, ext_1.text
+    by_id_1 = {d["id"]: d for d in ext_1.json()["documents"]}
+    assert by_id_1["D1"]["status"] == "final"
+    assert by_id_1["D2"]["status"] == "draft"
+
+    up_1 = client.post(
+        "/api/context-war/upload",
+        data={"case_id": "CASE-001", "question": "Is the student eligible for Nexa?"},
+        files=[("files", ("earlier_draft_case.txt", packet_1, "text/plain"))],
+    )
+    assert up_1.status_code == 200, up_1.text
+    assert up_1.json() == {
+        "case_id": "CASE-001",
+        "decision": "eligible",
+        "evidence": ["D1", "D3", "D5"],
+    }
+
+    # Passive replacement wording ("Approved draft replaced") must not misclassify D1 as draft.
+    packet_2 = (
+        "D1: Final official Nexa policy. Approved draft replaced.\n"
+        "Minimum CGPA 7.0 and zero active backlogs.\n"
+        "D2: Policy - Nexa requires CGPA >= 7.0 and zero active backlogs.\n"
+        "D3: Student CGPA is 7.2.\n"
+        "D5: Zero active backlogs.\n"
+    ).encode("utf-8")
+
+    ext_2 = client.post(
+        "/api/documents/extract",
+        files=[("files", ("passive_draft_replaced.txt", packet_2, "text/plain"))],
+    )
+    assert ext_2.status_code == 200, ext_2.text
+    by_id_2 = {d["id"]: d for d in ext_2.json()["documents"]}
+    assert by_id_2["D1"]["status"] == "final"
+
+    up_2 = client.post(
+        "/api/context-war/upload",
+        data={"case_id": "CASE-001", "question": "Is the student eligible for Nexa?"},
+        files=[("files", ("passive_draft_replaced.txt", packet_2, "text/plain"))],
+    )
+    assert up_2.status_code == 200, up_2.text
+    assert up_2.json() == {
+        "case_id": "CASE-001",
+        "decision": "eligible",
+        "evidence": ["D1", "D3", "D5"],
+    }
+
+
+def test_multiword_status_headers_normalize_to_canonical_values() -> None:
+    """Multi-word Status headers like 'Final Official' and 'Approved Final' map to 'final'."""
+    clf = DocumentClassifier()
+    assert clf.classify("Status: Final Official\nNexa requires CGPA >= 7.0.").status == "final"
+    assert clf.classify("Status: Approved Final\nNexa requires CGPA >= 7.0.").status == "final"
+    assert clf.classify("Status: Draft Version\nNexa requires CGPA >= 7.5.").status == "draft"
+    assert clf.classify("Status: Superseded Record\nStudent CGPA is 6.5.").status == "superseded"
+
+
+def test_segmenter_handles_ocr_dropped_colon_after_id(client: TestClient) -> None:
+    """Splits records cleanly even when OCR drops ':' or '-' after D1/D2/D3/D5."""
+    packet = (
+        "D1 Final official Nexa policy - CGPA >= 7.0 and zero active backlogs.\n"
+        "D2 Draft policy - CGPA >= 7.5.\n"
+        "D3 Student CGPA is 7.2.\n"
+        "D5 Zero active backlogs.\n"
+    ).encode("utf-8")
+
+    ext = client.post(
+        "/api/documents/extract",
+        files=[("files", ("dropped_colons.txt", packet, "text/plain"))],
+    )
+    assert ext.status_code == 200, ext.text
+    docs = ext.json()["documents"]
+    assert [d["id"] for d in docs] == ["D1", "D2", "D3", "D5"]
+    assert docs[0]["status"] == "final"
+    assert docs[1]["status"] == "draft"
+
+    up = client.post(
+        "/api/context-war/upload",
+        data={"case_id": "CASE-001", "question": "Is the student eligible for Nexa?"},
+        files=[("files", ("dropped_colons.txt", packet, "text/plain"))],
+    )
+    assert up.status_code == 200, up.text
+    assert up.json() == {
+        "case_id": "CASE-001",
+        "decision": "eligible",
+        "evidence": ["D1", "D3", "D5"],
+    }

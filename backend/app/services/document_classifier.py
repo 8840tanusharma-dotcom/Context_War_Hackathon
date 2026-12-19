@@ -139,21 +139,58 @@ def _header_section(text: str, max_lines: int = 4) -> str:
     return "\n".join(lines[:max_lines])
 
 
+_DRAFT_REFERENCE_RE = re.compile(
+    r"\b(?:supersedes|replaces|overrides|replacing|overriding|not\s+a|no\s+longer\s+a|"
+    r"final\s+version\s+of)\b(?:\s+[a-z0-9_-]+){0,3}\s+"
+    r"(?:draft|provisional|tentative|preliminary)\b"
+    r"|\b(?:draft|provisional|tentative|preliminary)\s+"
+    r"(?:has\s+been\s+|is\s+|was\s+)?(?:replaced|superseded|overridden|retired|deprecated|archived)\b",
+    re.IGNORECASE,
+)
+
+
+def _canonicalize_status(raw_status: str) -> str:
+    """Map single- or multi-word Status headers (e.g., 'Final Official') to canonical status tokens."""
+    normalized = _normalize_label(raw_status)
+    if not normalized:
+        return ""
+    tokens = set(normalized.split("_"))
+    if tokens & {"superseded", "deprecated", "expired", "retracted", "cancelled", "canceled", "archived"}:
+        return "superseded"
+    if tokens & {"draft", "provisional", "tentative", "preliminary", "pending"}:
+        return "draft"
+    if tokens & {"final", "approved", "published", "active", "verified", "corrected"}:
+        return "final"
+    return normalized
+
+
 def _infer_status(text: str, lower: str) -> str:
     """Infer lifecycle status ('final', 'draft', 'superseded', ...)."""
-    match = _EXPLICIT_STATUS_RE.search(_header_section(text))
+    header = _header_section(text)
+    match = _EXPLICIT_STATUS_RE.search(header)
     if match:
-        normalized = _normalize_label(match.group(1))
-        if normalized:
-            return normalized
+        canonical = _canonicalize_status(match.group(1))
+        if canonical:
+            return canonical
 
     if any(cue in lower for cue in _INACTIVE_STATUS_CUES):
         return "superseded"
 
-    if any(re.search(rf"\b{re.escape(cue)}\b", lower) for cue in _DRAFT_CUES):
+    # Strip references where a final document merely mentions replacing or negating an earlier draft.
+    masked_lower = _DRAFT_REFERENCE_RE.sub(" ", lower)
+
+    # Check the top header line first so "(Draft Policy)" or "[Final Policy]" wins decisively.
+    first_line = text.splitlines()[0].lower() if text.splitlines() else lower
+    masked_first_line = _DRAFT_REFERENCE_RE.sub(" ", first_line)
+    if any(re.search(rf"\b{re.escape(cue)}\b", masked_first_line) for cue in _DRAFT_CUES):
+        return "draft"
+    if re.search(r"\b(?:final|approved|published|active|verified)\b", masked_first_line):
+        return "final"
+
+    if any(re.search(rf"\b{re.escape(cue)}\b", masked_lower) for cue in _DRAFT_CUES):
         return "draft"
 
-    if re.search(r"\b(?:final|approved|published|active|verified)\b", lower):
+    if re.search(r"\b(?:final|approved|published|active|verified)\b", masked_lower):
         return "final"
 
     return "final"
