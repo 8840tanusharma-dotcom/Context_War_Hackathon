@@ -39,17 +39,10 @@ def create_app() -> FastAPI:
         version="0.1.0",
     )
 
-    # Allow local frontend dev origins when calling the backend directly (outside Vite proxy).
+    # Combine local dev origins with any configured production origins from CORS_ORIGINS.
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:4173",
-            "http://127.0.0.1:4173",
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ],
+        allow_origins=settings.get_allowed_cors_origins(),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

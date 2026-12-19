@@ -5,6 +5,28 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+DEFAULT_LOCAL_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+)
+
+
+def parse_cors_origins(raw_origins: str) -> list[str]:
+    """Parse comma-separated CORS origins, trimming whitespace/slashes and rejecting wildcards."""
+    parsed: list[str] = []
+    for item in (raw_origins or "").split(","):
+        cleaned = item.strip().rstrip("/")
+        if not cleaned or cleaned == "*":
+            continue
+        if cleaned not in parsed:
+            parsed.append(cleaned)
+    return parsed
+
+
 class Settings(BaseSettings):
     """Centralized configuration for the ProofIQ backend.
 
@@ -18,6 +40,9 @@ class Settings(BaseSettings):
     max_documents: int = 30
     max_file_size_bytes: int = 5 * 1024 * 1024  # 5 MB per uploaded file
     max_pdf_pages: int = 50
+
+    # Additional allowed frontend origins (comma-separated, e.g., Vercel production/preview URLs).
+    cors_origins: str = ""
 
     # Scanned PDF OCR configuration (PyMuPDF + Tesseract via pytesseract).
     tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
@@ -35,6 +60,14 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    def get_allowed_cors_origins(self) -> list[str]:
+        """Return deduplicated local dev origins combined with configured CORS_ORIGINS."""
+        combined: list[str] = list(DEFAULT_LOCAL_CORS_ORIGINS)
+        for origin in parse_cors_origins(self.cors_origins):
+            if origin not in combined:
+                combined.append(origin)
+        return combined
 
 
 @lru_cache
