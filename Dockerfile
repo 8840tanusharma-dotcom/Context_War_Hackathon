@@ -2,7 +2,11 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    TESSERACT_CMD=/usr/bin/tesseract
+    TESSERACT_CMD=/usr/bin/tesseract \
+    OMP_THREAD_LIMIT=1 \
+    OCR_TIMEOUT_SECONDS=120 \
+    OCR_DPI=200 \
+    OCR_TESSERACT_CONFIG="--oem 1 --psm 3"
 
 WORKDIR /app
 

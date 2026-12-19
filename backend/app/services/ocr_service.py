@@ -16,9 +16,21 @@ logger = logging.getLogger("proofiq.ocr")
 
 DEFAULT_TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 DEFAULT_OCR_LANGUAGE = "eng"
-DEFAULT_OCR_DPI = 300
-DEFAULT_OCR_TIMEOUT_SECONDS = 60.0
-MAX_RENDER_DIMENSION_PX = 4096
+DEFAULT_OCR_DPI = 200
+DEFAULT_OCR_TIMEOUT_SECONDS = 120.0
+DEFAULT_TESSERACT_CONFIG = "--oem 1 --psm 3"
+MAX_RENDER_DIMENSION_PX = 2800
+
+# Prevent Tesseract 5 OpenMP thread thrashing inside CPU-throttled Docker containers (e.g., Render).
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+# Cache successful Tesseract version/language subprocess probes keyed by (executable_path, mtime_ns).
+_RUNTIME_PROBE_CACHE: dict[tuple[str, int], tuple[str, bool]] = {}
+
+
+def clear_ocr_status_cache() -> None:
+    """Clear cached Tesseract runtime probes (useful in tests or after binary updates)."""
+    _RUNTIME_PROBE_CACHE.clear()
 
 WINDOWS_TESSERACT_INSTALL_HINT = (
     "Install Tesseract OCR on Windows via winget (`winget install UB-Mannheim.TesseractOCR`) "
@@ -92,6 +104,43 @@ def find_tesseract_executable(configured_cmd: str = "") -> Optional[str]:
     return None
 
 
+def _probe_tesseract_runtime(pytesseract_module, tesseract_exe: str) -> tuple[Optional[str], bool, Optional[str]]:
+    """Probe Tesseract version and English language availability, caching successful checks."""
+    try:
+        mtime_ns = os.stat(tesseract_exe).st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+
+    cache_key = (tesseract_exe, mtime_ns)
+    cached = _RUNTIME_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        cached_version, cached_eng = cached
+        return cached_version, cached_eng, None
+
+    tesseract_version: Optional[str] = None
+    has_english = False
+    tesseract_error: Optional[str] = None
+
+    try:
+        tesseract_version = str(pytesseract_module.get_tesseract_version()).splitlines()[0].strip()
+    except Exception as exc:
+        tesseract_version = None
+        tesseract_error = f"{type(exc).__name__}: {exc}"
+
+    if tesseract_version:
+        try:
+            langs = pytesseract_module.get_languages(config="")
+            has_english = DEFAULT_OCR_LANGUAGE in {lang.lower() for lang in langs}
+        except Exception as exc:
+            has_english = False
+            tesseract_error = f"Unable to inspect Tesseract languages ({type(exc).__name__}: {exc})"
+
+    if tesseract_version and has_english and mtime_ns:
+        _RUNTIME_PROBE_CACHE[cache_key] = (tesseract_version, has_english)
+
+    return tesseract_version, has_english, tesseract_error
+
+
 def get_ocr_status(configured_cmd: str = "") -> dict:
     """Return real runtime availability of PyMuPDF, Pillow, pytesseract, and Tesseract."""
     has_pymupdf = False
@@ -119,18 +168,10 @@ def get_ocr_status(configured_cmd: str = "") -> dict:
         pytesseract = _configure_pytesseract(tesseract_exe)
         has_pytesseract = True
         if tesseract_exe:
-            try:
-                tesseract_version = str(pytesseract.get_tesseract_version()).splitlines()[0].strip()
-            except Exception as exc:
-                tesseract_version = None
-                tesseract_error = f"{type(exc).__name__}: {exc}"
-            if tesseract_version:
-                try:
-                    langs = pytesseract.get_languages(config="")
-                    has_english = DEFAULT_OCR_LANGUAGE in {lang.lower() for lang in langs}
-                except Exception as exc:
-                    has_english = False
-                    tesseract_error = f"Unable to inspect Tesseract languages ({type(exc).__name__}: {exc})"
+            tesseract_version, has_english, tesseract_error = _probe_tesseract_runtime(
+                pytesseract,
+                tesseract_exe,
+            )
     except ImportError:
         pass
 
@@ -171,14 +212,37 @@ def get_ocr_status(configured_cmd: str = "") -> dict:
 
 
 def _render_page_pixmap(page, pymupdf_module, target_dpi: int):
-    """Render a PyMuPDF page to a high-res RGB pixmap, capping huge page dimensions safely."""
+    """Render a PyMuPDF page to a compact grayscale pixmap, capping oversized pages safely."""
     scale = max(target_dpi, 72) / 72.0
     rect = page.rect
     max_pt = max(rect.width, rect.height, 1.0)
     if max_pt * scale > MAX_RENDER_DIMENSION_PX:
         scale = MAX_RENDER_DIMENSION_PX / max_pt
     matrix = pymupdf_module.Matrix(scale, scale)
-    return page.get_pixmap(matrix=matrix, alpha=False)
+    return page.get_pixmap(matrix=matrix, colorspace=pymupdf_module.csGRAY, alpha=False)
+
+
+def _pixmap_to_pil_image(pixmap, image_module, image_ops_module):
+    """Convert a grayscale PyMuPDF pixmap directly to a PIL image with lightweight contrast cleanup."""
+    if pixmap.n == 1:
+        if pixmap.stride == pixmap.width:
+            img = image_module.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+        else:
+            img = image_module.frombytes(
+                "L",
+                (pixmap.width, pixmap.height),
+                pixmap.samples,
+                "raw",
+                "L",
+                pixmap.stride,
+                1,
+            )
+    else:
+        with image_module.open(BytesIO(pixmap.tobytes("png"))) as loaded:
+            img = loaded.convert("L")
+
+    # Zero-cutoff autocontrast improves faint scans in C speed and is a no-op on crisp/blank pages.
+    return image_ops_module.autocontrast(img, cutoff=0)
 
 
 class OcrService:
@@ -192,12 +256,14 @@ class OcrService:
         timeout_seconds: float = DEFAULT_OCR_TIMEOUT_SECONDS,
         dpi: int = DEFAULT_OCR_DPI,
         language: str = DEFAULT_OCR_LANGUAGE,
+        tesseract_config: str = DEFAULT_TESSERACT_CONFIG,
     ) -> None:
         self.tesseract_cmd = tesseract_cmd
         self.max_pages = max_pages
         self.timeout_seconds = timeout_seconds
         self.dpi = dpi
         self.language = language
+        self.tesseract_config = tesseract_config
 
     def extract_pages_from_pdf(
         self,
@@ -228,8 +294,10 @@ class OcrService:
             )
 
         import pymupdf
-        from PIL import Image
+        from PIL import Image, ImageOps
 
+        # Ensure single-threaded OpenMP execution to prevent CPU thrashing on small containers.
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
         pytesseract = _configure_pytesseract(status["tesseract_executable"])
 
         start = time.monotonic()
@@ -278,13 +346,15 @@ class OcrService:
                 )
 
             logger.info(
-                "Starting OCR for '%s': target_pages=%d/%d dpi=%d lang=%s timeout=%.1fs cmd=%s",
+                "Starting OCR for '%s': target_pages=%d/%d dpi=%d lang=%s config=%r timeout=%.1fs omp=%s cmd=%s",
                 filename,
                 len(target_indices),
                 page_count,
                 self.dpi,
                 self.language,
+                self.tesseract_config,
                 self.timeout_seconds,
+                os.environ.get("OMP_THREAD_LIMIT", "default"),
                 pytesseract.pytesseract.tesseract_cmd,
             )
 
@@ -293,28 +363,34 @@ class OcrService:
                 current_page_num = idx + 1
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.2:
+                    elapsed_so_far = time.monotonic() - start
                     logger.warning(
-                        "OCR timed out for '%s' at page %d (%d/%d processed).",
+                        "OCR timed out for '%s' before page %d (%d/%d processed, %.2fs elapsed).",
                         filename,
                         current_page_num,
                         processed_count,
                         len(target_indices),
+                        elapsed_so_far,
                     )
                     raise OcrError(
-                        f"OCR processing timed out for '{filename}' after "
-                        f"{self.timeout_seconds:.0f}s (completed {processed_count}/{len(target_indices)} page(s)).",
+                        f"OCR processing timed out for '{filename}' after {elapsed_so_far:.1f}s "
+                        f"(limit: {self.timeout_seconds:.0f}s, DPI: {self.dpi}, "
+                        f"completed {processed_count}/{len(target_indices)} page(s)). "
+                        "Increase OCR_TIMEOUT_SECONDS or upload a cleaner/lower-density scan.",
                         status_code=504,
                         code="ocr_timeout",
                     )
 
+                page_start = time.monotonic()
                 page = doc.load_page(idx)
                 pixmap = _render_page_pixmap(page, pymupdf, self.dpi)
-                png_bytes = pixmap.tobytes("png")
-                with Image.open(BytesIO(png_bytes)) as img:
+                img = _pixmap_to_pil_image(pixmap, Image, ImageOps)
+                try:
                     try:
                         text = pytesseract.image_to_string(
                             img,
                             lang=self.language,
+                            config=self.tesseract_config,
                             timeout=max(1.0, remaining),
                         )
                     except pytesseract.TesseractNotFoundError as exc:
@@ -345,29 +421,39 @@ class OcrService:
                             code="tesseract_error",
                         ) from exc
                     except RuntimeError as exc:
+                        elapsed_page = time.monotonic() - page_start
                         logger.warning(
-                            "Tesseract timeout on page %d of '%s': %s",
+                            "Tesseract timeout on page %d/%d of '%s' after %.2fs (limit=%.1fs, dpi=%d): %s",
                             current_page_num,
+                            page_count,
                             filename,
+                            elapsed_page,
+                            self.timeout_seconds,
+                            self.dpi,
                             exc,
                         )
                         raise OcrError(
-                            f"OCR timed out on page {current_page_num}/{page_count} of '{filename}'.",
+                            f"OCR timed out on page {current_page_num}/{page_count} of '{filename}' "
+                            f"after {elapsed_page:.1f}s (limit: {self.timeout_seconds:.0f}s, DPI: {self.dpi}). "
+                            "Increase OCR_TIMEOUT_SECONDS or upload a clearer/smaller scan.",
                             status_code=504,
                             code="ocr_timeout",
                         ) from exc
+                finally:
+                    img.close()
 
                 cleaned = text.strip() if text else ""
                 if cleaned:
                     results[idx] = cleaned
                 logger.info(
-                    "OCR page %d/%d for '%s': %dx%d px, %d chars",
+                    "OCR page %d/%d for '%s': %dx%d px (gray), %d chars in %.2fs",
                     current_page_num,
                     page_count,
                     filename,
                     pixmap.width,
                     pixmap.height,
                     len(cleaned),
+                    time.monotonic() - page_start,
                 )
 
             elapsed = time.monotonic() - start

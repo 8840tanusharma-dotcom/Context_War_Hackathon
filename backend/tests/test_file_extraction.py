@@ -883,3 +883,153 @@ def test_ocr_unavailable_returns_specific_error_not_generic(client: TestClient, 
     assert "missing_ocr.pdf" in body["message"]
     assert r"C:\Program Files\Tesseract-OCR\tesseract.exe" in body["message"]
     assert body["message"].lower() != "extraction failed"
+
+
+def test_ocr_timeout_handling_returns_504_with_diagnostics(client: TestClient, monkeypatch) -> None:
+    """Per-page Tesseract timeout returns HTTP 504 ocr_timeout with limit, DPI, and page details."""
+    import pytesseract
+    from app.services.ocr_service import OcrError, OcrService
+
+    scanned_pdf = _build_real_scanned_pdf_bytes([["Timed out sample scan text."]])
+
+    def _raise_timeout(*args, **kwargs):
+        raise RuntimeError("Tesseract process timeout")
+
+    monkeypatch.setattr(pytesseract, "image_to_string", _raise_timeout)
+
+    service = OcrService(timeout_seconds=15.0, dpi=200)
+    try:
+        service.extract_text_from_pdf(scanned_pdf, "ProofIQ_Eligible_Scanned_Test.pdf")
+        assert False, "Expected OcrError for Tesseract timeout"
+    except OcrError as exc:
+        assert exc.status_code == 504
+        assert exc.code == "ocr_timeout"
+        assert "ProofIQ_Eligible_Scanned_Test.pdf" in exc.message
+        assert "page 1/1" in exc.message.lower()
+        assert "15s" in exc.message
+        assert "DPI: 200" in exc.message
+        assert "OCR_TIMEOUT_SECONDS" in exc.message
+
+    # Also verify HTTP endpoint surfaces the 504 JSON error cleanly.
+    response = client.post(
+        "/api/documents/extract",
+        files=[("files", ("ProofIQ_Eligible_Scanned_Test.pdf", scanned_pdf, "application/pdf"))],
+    )
+    assert response.status_code == 504
+    body = response.json()
+    assert body["error"] == "File Extraction Error"
+    assert body["code"] == "ocr_timeout"
+    assert "page 1/1" in body["message"].lower()
+
+
+def test_ocr_deadline_exhausted_between_pages(monkeypatch) -> None:
+    """Multi-page OCR stops cleanly with 504 when remaining time budget is exhausted."""
+    import pytesseract
+    from app.services import ocr_service
+    from app.services.ocr_service import OcrError, OcrService
+
+    scanned_pdf = _build_real_scanned_pdf_bytes([
+        ["Page one content for deadline test."],
+        ["Page two content for deadline test."],
+    ])
+
+    clock_values = iter([0.0, 0.5, 0.6, 5.0, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6])
+    monkeypatch.setattr(ocr_service.time, "monotonic", lambda: next(clock_values, 10.0))
+    monkeypatch.setattr(pytesseract, "image_to_string", lambda *args, **kwargs: "Page one text")
+
+    service = OcrService(timeout_seconds=2.0, dpi=200)
+    try:
+        service.extract_text_from_pdf(scanned_pdf, "two_page_timeout.pdf")
+        assert False, "Expected OcrError when deadline is exhausted before page 2"
+    except OcrError as exc:
+        assert exc.status_code == 504
+        assert exc.code == "ocr_timeout"
+        assert "completed 1/2 page(s)" in exc.message
+
+
+def test_ocr_optimization_env_config_grayscale_and_probe_cache(monkeypatch) -> None:
+    """Verifies env-configurable OCR settings, grayscale rendering, fast config, and probe caching."""
+    import os
+    import pymupdf
+    import pytesseract
+    from app.core.config import Settings
+    from app.services import ocr_service
+    from app.services.ocr_service import (
+        DEFAULT_OCR_DPI,
+        DEFAULT_OCR_TIMEOUT_SECONDS,
+        DEFAULT_TESSERACT_CONFIG,
+        MAX_RENDER_DIMENSION_PX,
+        OcrService,
+        _render_page_pixmap,
+        clear_ocr_status_cache,
+        get_ocr_status,
+    )
+
+    assert DEFAULT_OCR_DPI == 200
+    assert DEFAULT_OCR_TIMEOUT_SECONDS == 120.0
+    assert DEFAULT_TESSERACT_CONFIG == "--oem 1 --psm 3"
+    assert os.environ.get("OMP_THREAD_LIMIT") == "1"
+
+    # Verify Settings loads OCR timeout, DPI, and Tesseract config from environment variables.
+    monkeypatch.setenv("OCR_TIMEOUT_SECONDS", "95")
+    monkeypatch.setenv("OCR_DPI", "180")
+    monkeypatch.setenv("OCR_TESSERACT_CONFIG", "--oem 1 --psm 6")
+    cfg = Settings()
+    assert cfg.ocr_timeout_seconds == 95.0
+    assert cfg.ocr_dpi == 180
+    assert cfg.ocr_tesseract_config == "--oem 1 --psm 6"
+
+    # Verify grayscale rendering and oversized page capping.
+    doc = pymupdf.open()
+    try:
+        normal_page = doc.new_page(width=612, height=792)
+        pix_normal = _render_page_pixmap(normal_page, pymupdf, 200)
+        assert pix_normal.n == 1  # grayscale
+        assert 1690 <= pix_normal.width <= 1710
+
+        huge_page = doc.new_page(width=4000, height=6000)
+        pix_huge = _render_page_pixmap(huge_page, pymupdf, 200)
+        assert pix_huge.n == 1
+        assert max(pix_huge.width, pix_huge.height) <= MAX_RENDER_DIMENSION_PX
+    finally:
+        doc.close()
+
+    # Verify runtime probe cache avoids extra Tesseract subprocesses on repeated checks.
+    clear_ocr_status_cache()
+    calls = {"version": 0, "langs": 0}
+    orig_ver = pytesseract.get_tesseract_version
+    orig_langs = pytesseract.get_languages
+
+    def _counted_ver(*args, **kwargs):
+        calls["version"] += 1
+        return orig_ver(*args, **kwargs)
+
+    def _counted_langs(*args, **kwargs):
+        calls["langs"] += 1
+        return orig_langs(*args, **kwargs)
+
+    monkeypatch.setattr(pytesseract, "get_tesseract_version", _counted_ver)
+    monkeypatch.setattr(pytesseract, "get_languages", _counted_langs)
+
+    status1 = get_ocr_status()
+    status2 = get_ocr_status()
+    if status1["available"]:
+        assert status2["available"] is True
+        assert calls["version"] == 1
+        assert calls["langs"] == 1
+
+    # Verify image_to_string receives optimized config & English language.
+    captured_kwargs = {}
+
+    def _capture_ocr(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return "Sample OCR result text"
+
+    monkeypatch.setattr(pytesseract, "image_to_string", _capture_ocr)
+    scanned_pdf = _build_real_scanned_pdf_bytes([["Sample text"]])
+    text, pages = OcrService().extract_text_from_pdf(scanned_pdf, "cfg_check.pdf")
+    assert pages == 1
+    assert "Sample OCR result text" in text
+    assert captured_kwargs.get("lang") == "eng"
+    assert captured_kwargs.get("config") == "--oem 1 --psm 3"
+    assert captured_kwargs.get("timeout", 0) > 1.0

@@ -45,6 +45,7 @@ def get_file_extraction_service(
         max_pages=settings.max_ocr_pages,
         timeout_seconds=settings.ocr_timeout_seconds,
         dpi=settings.ocr_dpi,
+        tesseract_config=settings.ocr_tesseract_config,
     )
     return FileExtractionService(
         max_file_size_bytes=settings.max_file_size_bytes,

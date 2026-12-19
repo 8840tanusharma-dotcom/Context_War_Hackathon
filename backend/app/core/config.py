@@ -22,8 +22,9 @@ class Settings(BaseSettings):
     # Scanned PDF OCR configuration (PyMuPDF + Tesseract via pytesseract).
     tesseract_cmd: str = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     max_ocr_pages: int = 15
-    ocr_timeout_seconds: float = 60.0
-    ocr_dpi: int = 300
+    ocr_timeout_seconds: float = 120.0
+    ocr_dpi: int = 200
+    ocr_tesseract_config: str = "--oem 1 --psm 3"
 
     # Placeholder credentials / database settings for upcoming phases.
     gemini_api_key: SecretStr = SecretStr("")
